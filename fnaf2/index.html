@@ -996,9 +996,12 @@ class NightRules {
   this.lastLocations=this.locSlots.map(slot=>stage.v[slot]);
   this.leftStart=Array(8).fill(false);
   this.stunUntil=Array(8).fill(0);
+  this.pendingMoves=Array(8).fill(null);
+  this.hallMaskAt=Array(8).fill(Infinity);
   this.nextMove=5;
   this.officeQueue=[];
   this.office=null;
+  this.blackoutLit=true;
   this.fatal=null;
   this.vents=new Map();
   this.maskReadyAt=Infinity;
@@ -1022,7 +1025,7 @@ class NightRules {
   this.puppet=null;
   this.priorFlash=false;
   this.priorCamera=0;
-  this.nextMangleRoll=Infinity;
+  this.mangleCameraTime=0;
   this.mangleAttack=false;
   this.nextGoldenRoll=5;
   this.nextGoldenHallRoll=1;
@@ -1031,7 +1034,7 @@ class NightRules {
   this.goldenExposure=0;
   this.goldenHall=false;
   this.goldenOffice=false;
-  this.foxy={dark:0,darkLossIn:.5,exposure:0,stunUntil:0,runningAt:null,second:1,opportunity:5};
+  this.foxy={dark:0,darkLossIn:.5,exposure:0,litUntil:0,stunUntil:0,runningAt:null,second:1,opportunity:5};
   this.shadowFreddy=false;
   this.endoVent=false;
   this.endoPrize=false;
@@ -1039,20 +1042,35 @@ class NightRules {
  position(index){return this.r.v[this.locSlots[index]]}
  place(index,room){
   if(this.position(index)===room)return;
+  if(index<ROUTES.length){this.pendingMoves[index]=null;this.hallMaskAt[index]=Infinity}
   this.r.set(this.locSlots[index],room);
   this.r.positionChanged?.(index,room);
  }
  retreat(index,room){
   const from=this.position(index);
+  this.pendingMoves[index]=null;
+  this.vents.delete(index);
   this.place(index,room);
   if((index===2||index===3||index===4)&&from===VENT_ATTACKS[index].entry)this.ventSound(index);
+  if(index===3){this.mangleAttack=false;this.mangleCameraTime=0}
   if(index===3||index===4)return;
   const r=this.r,delay=r.random(...RETREAT_DELAY_FRAMES)*STEP/r.night;
   this.stunUntil[index]=Math.max(this.stunUntil[index],r.time+delay)
  }
+ hallMaskStep(){
+  const r=this.r;
+  for(const index of [0,5]){
+   const eligible=index===0?this.position(0)===CLOSE_HALL:this.position(5)===HALL&&this.pendingMoves[5]===OFFICE;
+   if(!eligible||!this.masked){this.hallMaskAt[index]=Infinity;continue}
+   if(this.hallMaskAt[index]===Infinity)this.hallMaskAt[index]=r.time+1;
+   if(r.time+TICK_EPSILON<this.hallMaskAt[index])continue;
+   this.hallMaskAt[index]+=1;
+   if(r.random(1,10)===1)this.retreat(index,index===0?'9':'3');
+  }
+ }
  ventSound(index){
   const r=this.r,clip=r.audio(r.actors['535m'],'42hf');
-  if(clip)r.sound.play('vent:'+index,{key:clip[2],offset:0,length:.64,volume:.5,loop:false,replace:true})
+  if(clip)r.sound.play('vent:'+index,{key:clip[2],offset:0,length:Infinity,volume:.5,loop:false,overlap:true})
  }
  bbVoice(volume){
   const r=this.r,clip=r.audio(r.actors.ge4l,'78um');
@@ -1084,9 +1102,10 @@ class NightRules {
   if(up){
    this.monitorRaises++;
    this.cameraOpenedAt=r.time;
-   if(this.position(3)===OFFICE)this.nextMangleRoll=r.time+1;
+   this.commitVentAttacks();
    r.actors.e9dr.visible=false;
   }else{
+   this.markOverstay();
    this.reopenAt=r.time+1;
    this.winding=false;
    const emptyVent=[2,4,6].every(index=>this.position(index)!=='5');
@@ -1098,22 +1117,33 @@ class NightRules {
   const speaker=r.actors.d07t;
   if(speaker){r.sound.quiet(speaker.id);r.play(speaker,'u9l4')}
  }
- routeStep(index){
+ routeStep(index,roll=true){
   const r=this.r,room=this.position(index),route=ROUTES[index][room],level=this.level(index);
-  if(!route||!level||r.time+TICK_EPSILON<this.stunUntil[index])return;
-  if(!this.leftStart[index]&&r.night!==7){
-   const ahead={0:[1,2],2:[1],5:[6,7],7:[6]}[index];
-   if(ahead?.some(other=>!this.leftStart[other]))return;
+  if(!route||!level)return;
+  let next=this.pendingMoves[index];
+  if(next===null){
+   if(!roll)return;
+   if(!this.leftStart[index]&&r.night!==7){
+    const ahead={0:[1,2],2:[1],5:[6,7],7:[6]}[index];
+    if(ahead?.some(other=>!this.leftStart[other]))return;
+   }
+   if(r.random(1,20)>level)return;
+   next=Array.isArray(route)?route[r.random(0,route.length-1)]:route;
+   this.pendingMoves[index]=next;
   }
+  if(r.time+TICK_EPSILON<this.stunUntil[index])return;
   const cam=this.camera,flash=isOn(r.state(FLASH));
   if(room==='8'&&Number(r.state('캠번 2'))===8)return;
   if((index===0&&room===FAR_HALL||index===5&&room==='3')&&(cam===Number(room)||!cam&&flash))return;
-  if(r.random(1,20)>level)return;
-  const next=Array.isArray(route)?route[r.random(0,route.length-1)]:route;
   if(next===OFFICE&&OFFICE_ATTACKS[index]&&!cam)return;
-  if(index===1&&next===OFFICE&&(cam||isOn(r.state('빛오 2'))))return;
+  if(VENT_ATTACKS[index]?.entry===next){
+   if(index===1&&(cam||isOn(r.state(VENT_ATTACKS[index].light))))return;
+   if(index===2&&!cam&&isOn(r.state(VENT_ATTACKS[index].light)))return;
+   if((index===3||index===4)&&!cam)return;
+  }
   this.place(index,next);
   this.leftStart[index]=true;
+  if(index===1&&next==='6')this.stunUntil[index]=Math.max(this.stunUntil[index],r.time+500*STEP);
   if(OFFICE_ATTACKS[index]&&next===OFFICE)this.officeQueue.push({index,entered:r.time});
   if(VENT_ATTACKS[index]?.entry===next){
    const grace=index===1?(10-r.night)*100/60:index===2?6:0;
@@ -1124,6 +1154,7 @@ class NightRules {
  }
  scare(code,toy=false){
   const r=this.r;
+  if(r.requested)return;
   r.put('토이',toy?code:'0');r.put('구형 점스',toy?'0':code);r.put('퍼벳',0);
   r.requestScene('x9rh')
  }
@@ -1146,8 +1177,15 @@ class NightRules {
    }
   }
  }
+ markOverstay(){
+  const r=this.r;
+  if(r.time-this.cameraOpenedAt+TICK_EPSILON<20-2*r.night)return;
+  if(this.office?.shownAt===null)this.office.overstay=true;
+  for(const pending of this.officeQueue)pending.overstay=true;
+ }
  officeStep(){
   const r=this.r;
+  if(this.camera)this.markOverstay();
   if(!this.office&&!this.fatal&&numeric(r.state('look'))===0&&this.officeQueue.length){
    const pending=this.officeQueue.shift();
    this.office={...pending,forceAt:10*(Math.floor((pending.entered+TICK_EPSILON)/10)+1),shownAt:null,deadline:Infinity,ends:Infinity,safe:false};
@@ -1157,11 +1195,11 @@ class NightRules {
   const def=OFFICE_ATTACKS[visit.index];
   if(visit.shownAt===null){
    if(this.camera){
-    if(r.time-this.cameraOpenedAt>=20-2*r.night)visit.overstay=true;
+    if(visit.overstay)return;
     if(r.time+TICK_EPSILON<visit.forceAt)return;
     r.put(MONITOR,'f');
    }
-   if(visit.overstay){this.office=null;this.arm(visit.index);return}
+   if(visit.overstay){this.scare(def.scare,def.toy);return}
    visit.shownAt=r.time;
    visit.deadline=r.time+MASK_GRACE_FRAMES[r.night-1]/60;
    visit.ends=r.time+5;
@@ -1169,7 +1207,11 @@ class NightRules {
    this.startBlackout();
   }
   if(this.masked&&this.maskReadyAt<=visit.deadline+TICK_EPSILON&&r.time<=visit.deadline+STEP+TICK_EPSILON)visit.safe=true;
-  if(r.time+TICK_EPSILON<visit.ends)return;
+  if(r.time+TICK_EPSILON<visit.ends){
+   const frame=Math.floor((r.time-visit.shownAt+TICK_EPSILON)/STEP);
+   this.blackoutLit=frame<=20||frame<200&&r.random(1,100)<=(frame<100?50:7);
+   return
+  }
   this.endBlackout(def.sprite);
   this.office=null;
   if(visit.safe)this.retreat(visit.index,def.retreat);
@@ -1178,26 +1220,49 @@ class NightRules {
  startBlackout(){
   const r=this.r,noise=r.actors['1eq5'];
   r.put('look',1);
+  this.blackoutLit=true;
   r.actors.e9dr.visible=false;
   noise.visible=true;
  }
  endBlackout(sprite){
   const r=this.r,noise=r.actors['1eq5'];
   r.actors[sprite].visible=false;
+  this.blackoutLit=true;
   noise.visible=false;r.sound.quiet(noise.id);r.put('look',0)
+ }
+ commitVentAttacks(){
+  for(const [index,visit] of this.vents){
+   if(visit.committed||visit.slideEnds!==undefined)continue;
+   if(index===3||index===4){
+    if(this.monitorRaises>visit.enteredOnRaise)visit.committed=true;
+   }else if(this.r.time+TICK_EPSILON>=visit.ready){
+    visit.committed=true;
+    if(index===1)visit.forceAt=10*(Math.floor((this.r.time+TICK_EPSILON)/10)+1);
+   }
+  }
  }
  ventStep(){
   const r=this.r;
+  if(this.camera)this.commitVentAttacks();
   for(const [index,visit] of this.vents){
    const def=VENT_ATTACKS[index];
    if(visit.slideEnds!==undefined){
     if(r.time+TICK_EPSILON<visit.slideEnds)continue;
     this.endBlackout('88sn');
-    this.retreat(index,def.retreat);this.vents.delete(index);continue
+    this.retreat(index,def.retreat);continue
    }
-   if(visit.breached){
-    if(!this.camera){this.scare(def.scare,true);return}
-    if(r.time+TICK_EPSILON>=visit.breached)r.put(MONITOR,'f');
+   if(visit.committed){
+    if(index===3){
+     this.place(index,OFFICE);this.mangleCameraTime=0;
+    }else if(index===4){
+     this.place(index,'bb');this.bbVoiceAt=r.time+2;
+     for(const flag of [FLASH,'빛오 2','빛왼 2'])r.put(flag,'f');
+    }else{
+     if(index===1&&this.camera&&r.time+TICK_EPSILON>=visit.forceAt)r.put(MONITOR,'f');
+     if(!this.camera){this.scare(def.scare,true);return}
+     continue
+    }
+    this.vents.delete(index);
     continue
    }
    if(this.masked){
@@ -1212,53 +1277,48 @@ class NightRules {
     if(bonnie){
      if(r.random(1,crowded?3:2)!==1)continue;
      if(crowded){
-      this.retreat(index,def.retreat);this.vents.delete(index);continue
+      this.retreat(index,def.retreat);continue
      }
      const actor=r.actors['88sn'];
      r.point(actor,300,-.6);r.move(actor,45,-.6,4);actor.visible=true;
      this.startBlackout();visit.slideEnds=r.time+4
     }else if(r.time-visit.maskedAt+TICK_EPSILON>=VENT_RELEASE_SECONDS||r.random(1,VENT_RELEASE_ROLL)===1){
-     this.retreat(index,def.retreat);this.vents.delete(index);
+     this.retreat(index,def.retreat);
     }
     continue
    }
    visit.maskedAt=Infinity;
-   if(!this.camera)continue;
-   if((index===3||index===4)&&this.monitorRaises<=(visit.enteredOnRaise??0))continue;
-   if(index===3){
-    this.place(index,OFFICE);this.nextMangleRoll=r.time+1;
-   }else if(index===4){
-    this.place(index,'bb');
-    this.bbVoiceAt=r.time+2;
-    for(const flag of [FLASH,'빛오 2','빛왼 2'])r.put(flag,'f');
-   }else{
-    if(r.time+TICK_EPSILON<visit.ready)continue;
-    visit.breached=10*(Math.floor(r.time/10)+1);continue
-   }
-   this.vents.delete(index)
   }
  }
- mangleStep(){
+ mangleStep(dt,watched){
   const r=this.r;
   if(this.position(3)!==OFFICE)return;
-  if(!this.camera){if(this.mangleAttack&&numeric(r.state('look'))===0)this.scare('m',true);return}
-  if(this.mangleAttack||r.time+TICK_EPSILON<this.nextMangleRoll)return;
-  this.nextMangleRoll+=1;
-  this.mangleAttack=r.random(1,20)===1
+  if(watched&&!this.mangleAttack){
+   this.mangleCameraTime+=dt;
+   if(this.mangleCameraTime+TICK_EPSILON>=1){
+    this.mangleCameraTime=Math.max(0,this.mangleCameraTime-1);
+    this.mangleAttack=r.random(1,20)===1
+   }
+  }
+  if(!this.camera&&this.mangleAttack&&numeric(r.state('look'))===0)this.scare('m',true);
  }
- foxyStep(dt){
+ foxyStep(dt,pressed){
   const r=this.r,state=this.foxy,level=this.level(8),hall=this.position(8)===OFFICE;
   const blackout=numeric(r.state('look'))>0;
-  const flash=!blackout&&isOn(r.state(FLASH))&&!this.camera&&!isOn(r.state(MASK));
   if(!level)return;
   if(state.runningAt!==null){
-   if(!blackout&&(flash||r.time+TICK_EPSILON>=state.runningAt))this.scare('wf');
+   if(!blackout&&(pressed||r.time+TICK_EPSILON>=state.runningAt))this.scare('wf');
    return
   }
+  if(pressed)state.litUntil=Math.floor(r.time+TICK_EPSILON)+1;
+  const flash=r.time+TICK_EPSILON<state.litUntil;
   if(flash&&hall){
-   state.dark=0;state.stunUntil=r.time+50/60;state.exposure+=dt;
-   if(state.exposure+TICK_EPSILON>=100*r.night/60){
+   state.dark=0;
+   if(pressed)state.stunUntil=r.time+50*STEP;
+   state.exposure+=dt;
+   if(state.exposure>100*r.night*STEP+TICK_EPSILON){
     this.place(8,'8');state.exposure=0;state.stunUntil=r.time+r.random(500,999)/60;
+    state.litUntil=0;
    }
   }
   if(flash&&!hall){
@@ -1505,6 +1565,10 @@ class NightRules {
    r.actors['44ky'].shape=!freddy?2:chica?(bonnie?(flash?5:6):(flash?1:3)):(flash?0:4);
   }
   if(flash&&!cam&&this.position(9)===HALL)r.shape(r.actors['535m'],'8q7v');
+  if(flash&&!cam&&this.position(8)===OFFICE){
+   const freddy=this.position(0);
+   if(freddy===FAR_HALL||freddy===CLOSE_HALL)r.shape(r.actors['535m'],freddy===FAR_HALL?'8lvn':'ywuc');
+  }
   if(flash&&!cam&&this.position(8)!==OFFICE&&this.position(3)===HALL&&r.actors['535m'].shape===1){
    const shape=r.actors['535m'].variants.get('oghj');if(shape!==undefined)r.actors['535m'].shape=shape
   }
@@ -1520,20 +1584,31 @@ class NightRules {
  }
  step(dt){
   const r=this.r;
+  const watchedMangle=Boolean(this.camera)&&this.position(3)===OFFICE;
+  const hallLight=!this.camera&&!isOn(r.state(MASK))&&isOn(r.state(FLASH))&&
+   this.position(4)!=='bb'&&numeric(r.state('베터리2'))>TICK_EPSILON;
   this.lightStep(dt);
-  if(r.time+TICK_EPSILON>=this.nextMove){
-   this.nextMove+=5;
-   for(const index of MOTION_ORDER)this.routeStep(index)
+  const opportunity=r.time+TICK_EPSILON>=this.nextMove;
+  if(opportunity)this.nextMove+=5;
+  for(const index of MOTION_ORDER){
+   if(opportunity||this.pendingMoves[index]!==null)this.routeStep(index,opportunity);
   }
-  this.officeStep();this.fatalStep();
+  this.hallMaskStep();
+  this.officeStep();
+  if(r.requested)return;
+  this.fatalStep();
   if(r.requested)return;
   this.ventStep();
   if(r.requested)return;
-  this.mangleStep();
-  if(!r.requested)this.foxyStep(dt);
-  if(!r.requested)this.goldenStep(dt);
+  this.mangleStep(dt,watchedMangle);
+  if(r.requested)return;
+  this.foxyStep(dt,hallLight);
+  if(r.requested)return;
+  this.goldenStep(dt);
+  if(r.requested)return;
   this.cameraMovement();this.musicStep(dt);
-  if(!r.requested)this.puppetStep(dt);
+  this.puppetStep(dt);
+  if(r.requested)return;
   this.ambienceStep();
   this.visualStep()
  }
@@ -1637,6 +1712,7 @@ class SoundStage {
  constructor(cache){
   this.cache=cache;this.context=null;this.main=null;this.level=1;
   this.decoded=new Map();this.nowPlaying=new Map();this.use=0;this.audioBytes=0;this.errors=0;
+  this.oneShotId=0;
  }
  unlock(){
   try{
@@ -1689,8 +1765,8 @@ class SoundStage {
  }
  play(owner,asset){
   if(!asset||!this.context||document.hidden)return;
-  const {key,offset,length,volume,loop,loopEnd,replace}=asset;
-  const channel=owner+':'+key;
+  const {key,offset,length,volume,loop,loopEnd,replace,overlap}=asset;
+  const channel=owner+':'+key+(overlap?':'+(++this.oneShotId):'');
   if(this.nowPlaying.has(channel)){
    if(!replace)return;
    this.stop(channel)
@@ -1853,7 +1929,11 @@ class EntryStage {
  }
  remove(task){if(this.running.get(task.index)===task)this.running.delete(task.index)}
  delay(seconds){return Math.max(0,numeric(seconds))}
- requestScene(scene){if(!this.requested)this.requested=scene}
+ requestScene(scene){
+  if(this.requested)return;
+  this.requested=scene;
+  this.rules?.pendingMoves.fill(null)
+ }
  stopPeers(o,t){for(const task of this.jobs)if(task.o===o&&task!==t)task.stopped=true}
  compare(a,op,b){
   const number=sameNumber(a)&&sameNumber(b);
@@ -2407,7 +2487,7 @@ function paint(t){
   const camera=r.rules?.camera;
   const blank=camera&&r.rules.feedBlank(camera);
   const tuning=camera&&!reduced.matches&&r.time-cameraTuneAt<CAMERA_TUNE_SECONDS;
-  const frame=camera?`${camera}|${r.time-r.rules.feedChangedAt>=.12}|${Math.floor(r.time)%2}|${blank?(reduced.matches?0:Math.floor(r.time*30)):'feed'}|${tuning?Math.floor(r.time*60):''}`:'';
+  const frame=camera?`${camera}|${r.time-r.rules.feedChangedAt>=.12}|${Math.floor(r.time)%2}|${blank?(reduced.matches?0:Math.floor(r.time*30)):'feed'}|${tuning?Math.floor(r.time*60):''}`:String(r.rules?.blackoutLit);
   const changed=actorChanged();if(!repaint&&!changed&&frame===seenFrame)return;
   seenFrame=frame;
  }else{
@@ -2428,7 +2508,7 @@ function paint(t){
     for(const i of [0,2])cache.pinned.add(actor.pictures[i][1]);
    }
   }
-  for(const o of r.layers)paintActor(o);
+  for(const o of r.layers)if(r.rules?.blackoutLit!==false||o.id==='gwcl')paintActor(o);
   paintCameraFrame();paintNightHud();
   return
  }
